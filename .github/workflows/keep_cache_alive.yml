@@ -1,0 +1,70 @@
+name: Keep Cache Alive
+
+# GitHub removes a cache entry that has not been accessed in 7 days, and this
+# repository only builds when upstream or the config changes, so a quiet month
+# would expire both caches and make the next build start from nothing.
+# A restore-only touch every 3 days refreshes the last-access date without
+# rewriting the entry (entries are immutable, and restore never saves).
+on:
+  schedule:
+    - cron: '17 3 */3 * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # Must match the build workflow: the cache version is a hash of the path list
+  # and the compression method, so the paths below have to be byte-identical to
+  # the ones in build-ppe.yml or the entries will not match.
+  TARGET: qualcommax/ipq807x
+
+jobs:
+  keep-alive:
+    name: Refresh cache TTL
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      # The key carries run_id so it always misses; restore-keys then pull the
+      # newest real entry, which is what refreshes its TTL. Using the build's
+      # exact key would work today, but a restore-keys prefix keeps this working
+      # when the build's key is bumped (ccache-...-v2, dl-v2).
+      - name: Touch ccache
+        id: ccache
+        uses: actions/cache/restore@v6
+        with:
+          path: .ccache
+          key: ccache-${{ env.TARGET }}-keepalive-${{ github.run_id }}
+          restore-keys: |
+            ccache-${{ env.TARGET }}-
+
+      - name: Touch download pool
+        id: dl
+        uses: actions/cache/restore@v6
+        with:
+          path: dl
+          key: dl-keepalive-${{ github.run_id }}
+          restore-keys: |
+            dl-
+
+      # A miss is not a failure: the cache may have expired before this ran, or
+      # never have been written yet. It is worth seeing in the log, because the
+      # next build will be a full one.
+      - name: Report what was refreshed
+        run: |
+          set -euo pipefail
+          echo "===================================================="
+          echo " CACHE TTL REFRESH"
+          echo "===================================================="
+          if [ "${{ steps.ccache.outputs.cache-hit }}" = "true" ]; then
+            echo " ccache:  touched ($(du -sh .ccache 2>/dev/null | cut -f1 || echo '?'))"
+          else
+            echo "::warning::no ccache entry matched ccache-${{ env.TARGET }}- ; the next build starts cold"
+          fi
+          if [ "${{ steps.dl.outputs.cache-hit }}" = "true" ]; then
+            echo " dl pool: touched ($(du -sh dl 2>/dev/null | cut -f1 || echo '?'))"
+          else
+            echo "::warning::no dl pool matched dl- ; the next build re-downloads its sources"
+          fi
+          echo "===================================================="
