@@ -1,14 +1,23 @@
+# Kernel configuration for this image: pinned in "Pin ARM64 & IPQ8174 Kernel Feature Settings"
+# and asserted against the built kernel .config in "Assert Effective Kernel Config".
 name: Build OpenWrt - PPE-NSS
 
 on:
   workflow_dispatch:
   schedule:
-    # Run once a week on Friday morning at 05:00 PDT / 04:00 PST (12:00 UTC)
+    # Run once a week on Friday at 12:00 UTC (04:00 PST / 05:00 PDT)
     - cron: "0 12 * * 5"
+  # Lint-only job, so a change to this workflow is checked in minutes instead of
+  # being discovered by a 90-minute build.
+  pull_request:
+    paths:
+      - ".github/workflows/**"
 
 concurrency:
   group: build-openwrt-${{ github.ref }}
-  cancel-in-progress: false
+  # A second dispatch during a running build is almost always a mistake; a queued
+  # 90-minute job would also publish an image from a stale tree.
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -25,7 +34,30 @@ env:
     src-git amnezia https://github.com/this-username-has-been-taken/amneziawg-openwrt.git
   CUSTOM_FILES_PATH: files/
 
+  # Third-party inputs are fetched from their upstream branches, so each build picks
+  # up the latest of each: a fix pushed to the OpenWrt PR, to Qualcommax_NSS_Builder
+  # or to the luci branch lands in the next build without a commit here.
+  PR19071_URL: https://github.com/openwrt/openwrt/pull/19071.patch
+  HW_PPE_URL: https://raw.githubusercontent.com/JuliusBairaktaris/Qualcommax_NSS_Builder/main/patches/feeds/ppe-nss/packages/0001-sqm-scripts-pin-the-fork-that-carries-hw_ppe.patch
+  LUCI_PPE_QOS_REPO: https://github.com/JuliusBairaktaris/luci.git
+  LUCI_PPE_QOS_REF: luci-app-ppe-qos
+  SPEEDTEST_URL: https://install.speedtest.net/app/cli/ookla-speedtest-1.3.0-linux-aarch64.tgz
+
 jobs:
+  lint:
+    name: Lint Workflow
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+      - name: actionlint
+        run: |
+          set -euo pipefail
+          bash <(curl -fsSL --retry 3 https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash)
+          ./actionlint .github/workflows/*.yml
+
   check_commits:
     name: Check for New Commits
     runs-on: ubuntu-latest
@@ -38,11 +70,21 @@ jobs:
       config_new_commits: ${{ steps.check_config_repo_new_commits.outputs.new_commits }}
       config_commit_sha: ${{ steps.check_config_repo_new_commits.outputs.latest_commit_sha }}
     steps:
+      # A rate-limited or failing API answer used to yield the string "null", which
+      # compared as "different" and then handed ref: null to actions/checkout.
+      # These steps fail with a clear message instead.
       - name: Check for New Commits in Remote Repository
         id: check_new_commits
         run: |
-          latest_commit_sha=$(curl -sL -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/${{ env.UPSTREAM_REPO }}/commits?sha=${{ env.UPSTREAM_REF }}&per_page=1" | jq -r '.[0].sha')
-          last_built_commit_sha=$(curl -sL -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/${{ github.repository }}/releases/latest" | jq -r '.body' | grep -oP 'Build Commit: \K\w+' || echo '')
+          set -euo pipefail
+          api() {
+            curl -fsSL --retry 3 --retry-delay 2 --max-time 20 \
+              -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+              -H "Accept: application/vnd.github+json" "$1"
+          }
+          latest_commit_sha=$(api "https://api.github.com/repos/${{ env.UPSTREAM_REPO }}/commits?sha=${{ env.UPSTREAM_REF }}&per_page=1" | jq -r '.[0].sha // empty')
+          [[ "$latest_commit_sha" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::could not read a commit SHA for ${{ env.UPSTREAM_REPO }}@${{ env.UPSTREAM_REF }}"; exit 1; }
+          last_built_commit_sha=$(api "https://api.github.com/repos/${{ github.repository }}/releases/latest" | jq -r '.body // empty' | grep -oP 'Build Commit: \K\w+' || echo '')
           echo "new_commits=$([[ "$latest_commit_sha" != "$last_built_commit_sha" ]] && echo "true" || echo "false")" >> "$GITHUB_OUTPUT"
           echo "latest_commit_sha=$latest_commit_sha" >> "$GITHUB_OUTPUT"
 
@@ -52,19 +94,33 @@ jobs:
       - name: Check for New Commits in NSS Packages Repository
         id: check_nss_packages_repo_new_commits
         run: |
-          nss_packages_repo_latest_commit_sha=$(curl -sL -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/${{ env.NSS_REPO }}/commits?sha=${{ env.NSS_REF }}&per_page=1" | jq -r '.[0].sha')
-          nss_packages_repo_last_built_commit_sha=$(curl -sL -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/${{ github.repository }}/releases/latest" | jq -r '.body' | grep -oP 'NSS Packages Commit: \K\w+' || echo '')
+          set -euo pipefail
+          api() {
+            curl -fsSL --retry 3 --retry-delay 2 --max-time 20 \
+              -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+              -H "Accept: application/vnd.github+json" "$1"
+          }
+          nss_packages_repo_latest_commit_sha=$(api "https://api.github.com/repos/${{ env.NSS_REPO }}/commits?sha=${{ env.NSS_REF }}&per_page=1" | jq -r '.[0].sha // empty')
+          [[ "$nss_packages_repo_latest_commit_sha" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::could not read a commit SHA for ${{ env.NSS_REPO }}@${{ env.NSS_REF }}"; exit 1; }
+          nss_packages_repo_last_built_commit_sha=$(api "https://api.github.com/repos/${{ github.repository }}/releases/latest" | jq -r '.body // empty' | grep -oP 'NSS Packages Commit: \K\w+' || echo '')
           echo "new_commits=$([[ "$nss_packages_repo_latest_commit_sha" != "$nss_packages_repo_last_built_commit_sha" ]] && echo "true" || echo "false")" >> "$GITHUB_OUTPUT"
           echo "latest_commit_sha=$nss_packages_repo_latest_commit_sha" >> "$GITHUB_OUTPUT"
-          
+
           echo "Latest Commit SHA: $nss_packages_repo_latest_commit_sha"
           echo "Last Built Commit SHA: $nss_packages_repo_last_built_commit_sha"
 
       - name: Check for New Commits in Local Config Repository
         id: check_config_repo_new_commits
         run: |
-          config_commit_sha=$(curl -sL -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/${{ github.repository }}/commits?sha=main&per_page=1" | jq -r '.[0].sha')
-          last_built_config_commit_sha=$(curl -sL -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/${{ github.repository }}/releases/latest" | jq -r '.body' | grep -oP 'Config Commit: \K\w+' || echo '')
+          set -euo pipefail
+          api() {
+            curl -fsSL --retry 3 --retry-delay 2 --max-time 20 \
+              -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+              -H "Accept: application/vnd.github+json" "$1"
+          }
+          config_commit_sha=$(api "https://api.github.com/repos/${{ github.repository }}/commits?sha=main&per_page=1" | jq -r '.[0].sha // empty')
+          [[ "$config_commit_sha" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::could not read a commit SHA for ${{ github.repository }}@main"; exit 1; }
+          last_built_config_commit_sha=$(api "https://api.github.com/repos/${{ github.repository }}/releases/latest" | jq -r '.body // empty' | grep -oP 'Config Commit: \K\w+' || echo '')
           echo "new_commits=$([[ "$config_commit_sha" != "$last_built_config_commit_sha" ]] && echo "true" || echo "false")" >> "$GITHUB_OUTPUT"
           echo "latest_commit_sha=$config_commit_sha" >> "$GITHUB_OUTPUT"
 
@@ -73,13 +129,20 @@ jobs:
 
   build:
     name: Build OpenWrt Firmware
-    needs: check_commits
-    if: needs.check_commits.outputs.new_commits == 'true' || needs.check_commits.outputs.nss_packages_repo_new_commits == 'true' || needs.check_commits.outputs.config_new_commits == 'true' || github.event_name == 'workflow_dispatch'
+    # lint gates the build: a workflow that does not lint is not worth 90 minutes
+    # of runner time, and this is the cheapest place to catch it. lint and
+    # check_commits run in parallel, so the build only waits for the slower of the
+    # two (~1 min).
+    needs: [lint, check_commits]
+    # Never build on a pull_request: that event only runs the lint job.
+    if: github.event_name != 'pull_request' && (needs.check_commits.outputs.new_commits == 'true' || needs.check_commits.outputs.nss_packages_repo_new_commits == 'true' || needs.check_commits.outputs.config_new_commits == 'true' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     timeout-minutes: 360
     steps:
       - name: Free Disk Space
-        uses: jlumbroso/free-disk-space@main
+        # Pinned: @main would execute whatever is on that branch each run, and the
+        # repository has since moved to lumbroso-commons/free-disk-space.
+        uses: lumbroso-commons/free-disk-space@v2.0.0
         with:
           android: 'true'
           dotnet: 'true'
@@ -102,9 +165,11 @@ jobs:
           ref: ${{ needs.check_commits.outputs.latest_commit_sha }}
 
       - name: Apply Temporary Patch
+        # Always the PR's current patch, so a fix pushed to the PR is picked up by the
+        # next build without a commit here.
         run: |
           set -euo pipefail
-          curl -fsSL --retry 3 https://github.com/openwrt/openwrt/pull/19071.patch -o /tmp/19071.patch
+          curl -fsSL --retry 3 --retry-delay 2 --max-time 60 "${{ env.PR19071_URL }}" -o /tmp/19071.patch
           if patch -p1 --dry-run --forward </tmp/19071.patch >/dev/null 2>&1; then
             echo "Applying OpenWrt PR #19071 (OpenSSL QUIC/KTLS)..."
             patch -p1 --forward </tmp/19071.patch
@@ -126,7 +191,9 @@ jobs:
         run: |
           set -euo pipefail
           {
-            echo "SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)"
+            # Take the timestamp from THIS repository's commit, not from the upstream
+            # checkout the workspace is sitting on at this point.
+            echo "SOURCE_DATE_EPOCH=$(git -C custom_repo show -s --format=%ct HEAD)"
             echo "TZ=UTC"
             echo "LC_ALL=C"
             echo "KBUILD_BUILD_USER=builder"
@@ -145,17 +212,21 @@ jobs:
 
       - name: Inject and Index Single luci-app-qca-ppe-qos Package
         run: |
-          git clone --depth 1 --filter=blob:none --sparse --branch luci-app-ppe-qos https://github.com/JuliusBairaktaris/luci.git /tmp/luci-fork
+          set -euo pipefail
+          git clone --depth 1 --filter=blob:none --sparse --branch "${{ env.LUCI_PPE_QOS_REF }}" "${{ env.LUCI_PPE_QOS_REPO }}" /tmp/luci-fork
+          echo "luci-app-qca-ppe-qos at $(git -C /tmp/luci-fork rev-parse HEAD)"
           git -C /tmp/luci-fork sparse-checkout set applications/luci-app-qca-ppe-qos
           mkdir -p feeds/luci/applications
-          cp -rf /tmp/luci-fork/applications/luci-app-qca-ppe-qos feeds/luci/applications/
+          cp -R /tmp/luci-fork/applications/luci-app-qca-ppe-qos feeds/luci/applications/
           rm -rf /tmp/luci-fork
           ./scripts/feeds update -i luci
 
       - name: Apply Hardware PPE-QoS SQM Backend Patch
+        # Always the current patch from main, so an upstream change to the pin lands
+        # in the next build.
         run: |
           set -euo pipefail
-          curl -fsSL --retry 3 "https://raw.githubusercontent.com/JuliusBairaktaris/Qualcommax_NSS_Builder/main/patches/feeds/ppe-nss/packages/0001-sqm-scripts-pin-the-fork-that-carries-hw_ppe.patch" -o /tmp/hw_ppe.patch
+          curl -fsSL --retry 3 --retry-delay 2 --max-time 60 "${{ env.HW_PPE_URL }}" -o /tmp/hw_ppe.patch
           if patch -p1 -d feeds/packages --dry-run --forward </tmp/hw_ppe.patch >/dev/null 2>&1; then
             echo "Applying sqm-scripts hw_ppe fork patch..."
             patch -p1 -d feeds/packages --forward </tmp/hw_ppe.patch
@@ -184,33 +255,45 @@ jobs:
 
       - name: Download Official Ookla Speedtest Binary
         run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 --retry-delay 2 --max-time 120 "${{ env.SPEEDTEST_URL }}" -o /tmp/speedtest.tgz
           mkdir -p custom_repo/files/usr/bin
-          curl -fsSL --retry 3 https://install.speedtest.net/app/cli/ookla-speedtest-1.2.0-linux-aarch64.tgz | tar xz -C custom_repo/files/usr/bin speedtest
+          tar xzf /tmp/speedtest.tgz -C custom_repo/files/usr/bin speedtest
           chmod +x custom_repo/files/usr/bin/speedtest
+          rm -f /tmp/speedtest.tgz
 
       - name: Pin ARM64 & IPQ8174 Kernel Feature Settings
         # Linksys MX4300 (IPQ8174) = Quad Cortex-A53 r0p4 @ 2.2 GHz (ARMv8.0 + AES/PMULL/SHA1/SHA2 CE + CRC32).
         # No LSE, SHA512/SHA3, SM3/SM4, PAC (v8.3), BTI (v8.5), MTE, AMU, RAS, or SVE in hardware.
-        # On 6.18, SHA1/SHA256/ChaCha20/Poly1305 live in lib/crypto (and CRC32 in lib/crc) with
-        # promptless *_ARCH=y backends auto-selected whenever their parent algorithms are enabled.
+        #
+        # The kernel version is read from the tree instead of being hard-coded: the fragment
+        # filenames carry it, and a stale one silently edits a file no build reads
+        # Only symbols that exist in that version are pinned here; what the
+        # kernel actually ends up with is asserted after the build in "Assert Effective Kernel
+        # Config", which is what blocks a release.
         run: |
           set -euo pipefail
-          GEN_CFG=target/linux/generic/config-6.18
-          CFG=target/linux/qualcommax/config-6.18
-          SUB_CFG=target/linux/qualcommax/ipq807x/config-6.18
-          [ -f "$CFG" ]
-          [ -z "$(tail -c 1 "$CFG")" ] || echo "" >> "$CFG"
 
-          PATTERN='^(# )?CONFIG_(CRYPTO_(AES|GHASH)_ARM64_CE(_BLK|_CCM)?|KERNEL_MODE_NEON|CRYPTO_(SHA1|SHA256|CHACHA20|POLY1305)|HW_RANDOM_IPQ_RNG|CRYPTO_DEV_(QCE|QCOM_RNG)|RPS|XPS|RFS_ACCEL|BPF_JIT(_ALWAYS_ON)?|ARM64_LSE_ATOMICS|ARM64_SW_TTBR0_PAN|ARM_PMUV3|HW_PERF_EVENTS|ARM64_ERRATUM_8(43419|35769|32075|45719)|ARM64_(PTR_AUTH|BTI|SVE|MTE|AMU_EXTN|RAS_EXTN)|PREEMPT_NONE)(=| is not set)'
+          KVER=$(sed -n 's/^KERNEL_PATCHVER:=//p' target/linux/qualcommax/Makefile | tr -d '[:space:]')
+          [ -n "$KVER" ] || { echo "::error::cannot read KERNEL_PATCHVER from target/linux/qualcommax/Makefile"; exit 1; }
+          echo "Kernel version from the tree: $KVER"
 
-          echo "=== BEFORE (generic + qualcommax fragments) ==="
+          GEN_CFG=target/linux/generic/config-$KVER
+          CFG=target/linux/qualcommax/config-$KVER
+          SUB_CFG=target/linux/qualcommax/ipq807x/config-$KVER
           for f in "$GEN_CFG" "$CFG" "$SUB_CFG"; do
-            [ -f "$f" ] && grep -HE "$PATTERN" "$f" || true
+            [ -f "$f" ] || { echo "::error::no kernel config fragment for $KVER: $f"; exit 1; }
+          done
+
+          PATTERN='^(# )?CONFIG_(CRYPTO_(LIB_(AES|GF128HASH|SHA1|SHA256|CHACHA|POLY1305|CRC32)_ARCH|SHA1|SHA256|CHACHA20|CHACHA20POLY1305|AES_ARM64_CE_BLK|GHASH_ARM64_CE)|KERNEL_MODE_NEON|CRYPTO_DEV_QCE|RPS|XPS|RFS_ACCEL|BPF_JIT(_ALWAYS_ON)?|NET_SCH_CAKE|IFB|TCP_CONG_BBR|ARM64_(SW_TTBR0_PAN|ERRATUM_8(43419|32075)|LSE_ATOMICS|PTR_AUTH|BTI|SVE|MTE|AMU_EXTN|RAS_EXTN)|PREEMPT[A-Z_]*)(=| is not set)'
+
+          echo "=== BEFORE (generic + qualcommax fragments, $KVER) ==="
+          for f in "$GEN_CFG" "$CFG" "$SUB_CFG"; do
+            grep -HE "$PATTERN" "$f" || true
           done
 
           set_kcfg() {
-            sed -i -E "/^(# )?$1(=| is not set)/d" "$CFG"
-            [ -f "$SUB_CFG" ] && sed -i -E "/^(# )?$1(=| is not set)/d" "$SUB_CFG"
+            sed -i -E "/^(# )?$1(=| is not set)/d" "$CFG" "$SUB_CFG"
             if [ "$2" = n ]; then
               echo "# $1 is not set" >> "$CFG"
             else
@@ -218,41 +301,65 @@ jobs:
             fi
           }
 
-          # 1. ARMv8.0 Crypto Extensions (AES-ECB/CBC/CTR/XTS/CTS/CCM + GHASH/GCM via PMULL)
-          set_kcfg CONFIG_CRYPTO_AES_ARM64_CE y
-          set_kcfg CONFIG_CRYPTO_AES_ARM64_CE_BLK y
-          set_kcfg CONFIG_CRYPTO_AES_ARM64_CE_CCM y
-          set_kcfg CONFIG_CRYPTO_GHASH_ARM64_CE y
-
-          # 2. Built-in SHA1/SHA256 & ChaCha20/Poly1305 (auto-selects ARM64 CE & NEON *_ARCH=y on 6.18)
+          # 1. ARMv8.0 Crypto Extensions. On 7.x the accelerated backends are the promptless
+          #    CRYPTO_LIB_*_ARCH symbols in lib/crypto, default y on arm64 and selected by
+          #    whatever enables the parent algorithm. The old CRYPTO_AES_ARM64_CE_* and
+          #    CRYPTO_GHASH_ARM64_CE knobs are the crypto-API wrappers and are not needed for
+          #    them, and CRYPTO_AES_ARM64_CE itself no longer exists.
           set_kcfg CONFIG_KERNEL_MODE_NEON y
           set_kcfg CONFIG_CRYPTO_SHA1 y
           set_kcfg CONFIG_CRYPTO_SHA256 y
-          set_kcfg CONFIG_CRYPTO_CHACHA20 y
-          set_kcfg CONFIG_CRYPTO_POLY1305 y
 
-          # 3. Multi-Core Packet Steering & eBPF JIT (WireGuard / AmneziaWG / SQM / CAKE)
+          # 1b. WireGuard / AmneziaWG crypto built in. Both currently pull
+          #     kmod-crypto-lib-chacha20 and -chacha20poly1305 as modules; building the
+          #     crypto-API wrappers in removes a module load from the handshake path and
+          #     lets the NEON backends be reached from builtin code. The two hidden kmod
+          #     packages then come out empty, which is expected.
+          set_kcfg CONFIG_CRYPTO_CHACHA20 y
+          set_kcfg CONFIG_CRYPTO_CHACHA20POLY1305 y
+
+          # 1c. AES skcipher / AES-GCM through the crypto API (AF_ALG, software ESP), on top
+          #     of the lib/crypto backends that are already on. ~30 KB.
+          set_kcfg CONFIG_CRYPTO_AES_ARM64_CE_BLK y
+          set_kcfg CONFIG_CRYPTO_GHASH_ARM64_CE y
+
+          # 2. Multi-Core Packet Steering & eBPF JIT (WireGuard / AmneziaWG / SQM / CAKE).
+          #    BPF_JIT_ALWAYS_ON drops the interpreter entirely: a BPF program either JITs or
+          #    the load fails, which removes an attack surface and the interpreter's slowdown.
           set_kcfg CONFIG_RPS y
           set_kcfg CONFIG_XPS y
           set_kcfg CONFIG_RFS_ACCEL y
           set_kcfg CONFIG_BPF_JIT y
           set_kcfg CONFIG_BPF_JIT_ALWAYS_ON y
-          set_kcfg CONFIG_PREEMPT_NONE y
 
-          # 4. Cortex-A53 Architecture & r0p4 Mandatory Silicon Errata
-          set_kcfg CONFIG_ARM64_LSE_ATOMICS y
+          # 2b. CAKE, IFB and BBR built in rather than loaded as modules, so the shaper and
+          #     the congestion control are there the moment the network comes up. These are
+          #     pinned here rather than as CONFIG_KERNEL_* in mx4300-ppe.config because no
+          #     Config.in declares them, and defconfig would drop them. kmod-sched-cake,
+          #     kmod-ifb and kmod-tcp-bbr stay selected and install no .ko: OpenWrt's
+          #     kernel.mk checks modules.builtin and prints a NOTICE instead of failing, and
+          #     modprobe treats a built-in module as already loaded.
+          set_kcfg CONFIG_NET_SCH_CAKE y
+          set_kcfg CONFIG_IFB y
+          set_kcfg CONFIG_TCP_CONG_BBR y
+
+          # 3. Cortex-A53 r0p4 silicon errata. 843419 is what makes arch/arm64/Makefile pass
+          #    --fix-cortex-a53-843419 to the vmlinux link; the tree defaults it to n, which
+          #    leaves this affected part without the fix. 835769 no longer exists in 7.x (the
+          #    workaround became unconditional) and 845719 needs CONFIG_COMPAT, which this
+          #    target does not enable. 832075 is Cortex-A57 only, so it stays off.
           set_kcfg CONFIG_ARM64_ERRATUM_843419 y
-          set_kcfg CONFIG_ARM64_ERRATUM_835769 y
-          set_kcfg CONFIG_ARM64_ERRATUM_845719 y
-
-          # 5. Drop TTBR0 Page-Table Switching Overhead & Unused SoC / ARMv8.2–v9 Features
-          set_kcfg CONFIG_ARM64_SW_TTBR0_PAN n
-          set_kcfg CONFIG_HW_RANDOM_IPQ_RNG n
-          set_kcfg CONFIG_CRYPTO_DEV_QCE n
-          set_kcfg CONFIG_CRYPTO_DEV_QCOM_RNG n
-          set_kcfg CONFIG_ARM_PMUV3 n
-          set_kcfg CONFIG_HW_PERF_EVENTS n
           set_kcfg CONFIG_ARM64_ERRATUM_832075 n
+
+          # 4. Kernel-side hardening kept on. TTBR0 PAN is a real mitigation and costs one
+          #    register write per user-space access, so it is pinned on rather than off.
+          set_kcfg CONFIG_ARM64_SW_TTBR0_PAN y
+
+          # 5. Unused SoC / ARMv8.2-v9 features. QCE off keeps the crypto engine (and its
+          #    firmware path) out of the image: nothing here needs it, entropy comes from the
+          #    bootloader-seeded CRNG plus jitterentropy. ARM_PMUV3 is forced on for arm64
+          #    (no prompt) and HW_PERF_EVENTS is left at its default.
+          set_kcfg CONFIG_CRYPTO_DEV_QCE n
           set_kcfg CONFIG_ARM64_PTR_AUTH n
           set_kcfg CONFIG_ARM64_BTI n
           set_kcfg CONFIG_ARM64_SVE n
@@ -260,7 +367,7 @@ jobs:
           set_kcfg CONFIG_ARM64_AMU_EXTN n
           set_kcfg CONFIG_ARM64_RAS_EXTN n
 
-          echo "=== AFTER (qualcommax/config-6.18 overrides) ==="
+          echo "=== AFTER (qualcommax/config-$KVER overrides) ==="
           grep -HE "$PATTERN" "$CFG"
 
       - name: Configure Firmware Image
@@ -392,18 +499,6 @@ jobs:
           echo "All pre-flight assertions passed cleanly. Proceeding to dependency download and build."
           echo "===================================================="
 
-      - name: Compute ccache key
-        id: ccache
-        run: |
-          set -euo pipefail
-          tree=$(git rev-parse HEAD:toolchain)
-          sum=$({
-            echo "$tree"
-            grep -E '^CONFIG_(BINUTILS|GCC|LIBC|MUSL|GLIBC)_' .config
-            gcc --version; as --version
-          } | sha256sum | cut -c1-16)
-          echo "prefix=ccache-${{ env.TARGET }}-$sum-" >> "$GITHUB_OUTPUT"
-
       - name: Mount RAM Disk for ccache
         run: |
           mkdir -p .ccache
@@ -411,11 +506,13 @@ jobs:
           df -h .ccache
 
       - name: Restore ccache
+        # One fixed key. ccache hashes the compiler itself into every entry
+        # (CCACHE_COMPILERCHECK=content below), so a toolchain change is handled by ccache
+        # missing and recompiling, not by discarding the whole cache.
         uses: actions/cache@v6
         with:
           path: .ccache
-          key: ${{ steps.ccache.outputs.prefix }}${{ github.run_id }}
-          restore-keys: ${{ steps.ccache.outputs.prefix }}
+          key: ccache-${{ env.TARGET }}-v1
 
       - name: Print Configuration Summary
         run: |
@@ -432,19 +529,19 @@ jobs:
           if [ -d "custom_repo/${{ env.CUSTOM_FILES_PATH }}" ]; then
             echo "Copying custom files from custom_repo/${{ env.CUSTOM_FILES_PATH }}..."
             mkdir -p files
-            cp -r custom_repo/${{ env.CUSTOM_FILES_PATH }}/. files/
+            cp -R "custom_repo/${{ env.CUSTOM_FILES_PATH }}/." files/
           else
             echo "No custom files directory found at custom_repo/${{ env.CUSTOM_FILES_PATH }}; skipping."
           fi
 
       - name: Restore OpenWrt download pool (dl/)
+        # One fixed key, same reasoning: a tarball pool is content-addressed and extra
+        # tarballs in it are harmless, so the key does not need to track anything.
+        id: dl
         uses: actions/cache/restore@v6
         with:
           path: dl
-          key: dl-${{ hashFiles('feeds.conf.default', 'custom_repo/mx4300-ppe.config') }}-${{ github.run_id }}
-          restore-keys: |
-            dl-${{ hashFiles('feeds.conf.default', 'custom_repo/mx4300-ppe.config') }}-
-            dl-
+          key: dl-v1
 
       - name: Download Dependencies
         id: download
@@ -454,7 +551,7 @@ jobs:
           before=$(find dl -maxdepth 1 -type f 2>/dev/null | wc -l || echo 0)
           success=0
           for attempt in 1 2 3; do
-            if make -j$(nproc) V=sc download; then
+            if make -j"$(nproc)" V=sc download; then
               success=1
               break
             fi
@@ -466,23 +563,24 @@ jobs:
           echo "grew=$([ "$after" -gt "$before" ] && echo 1 || echo 0)" >> "$GITHUB_OUTPUT"
 
       - name: Save OpenWrt download pool (dl/)
-        if: steps.download.outputs.grew == '1'
+        # Only on a miss: an existing entry cannot be overwritten, and a hit means the
+        # pool is already stored.
+        if: steps.dl.outputs.cache-hit != 'true' && steps.download.outputs.grew == '1'
         uses: actions/cache/save@v6
         with:
           path: dl
-          key: dl-${{ hashFiles('feeds.conf.default', 'custom_repo/mx4300-ppe.config') }}-${{ github.run_id }}
+          key: dl-v1
 
       - name: Build Firmware
         env:
           CCACHE_COMPILERCHECK: content
           CCACHE_COMPRESS: "1"
           CCACHE_COMPRESSLEVEL: "1"
-          CCACHE_MAXSIZE: "6G"
           CCACHE_SLOPPINESS: include_file_ctime,include_file_mtime,time_macros,file_macro,locale
           CCACHE_BASEDIR: ${{ github.workspace }}
         run: |
           set -euo pipefail
-          if ! make -j$(nproc) BUILD_LOG=1 world; then
+          if ! make -j"$(nproc)" BUILD_LOG=1 world; then
             echo "::warning::Parallel build failed; retrying single-threaded for diagnostics"
             make -j1 V=sc world
           fi
@@ -493,6 +591,97 @@ jobs:
             CCACHE_DIR=.ccache staging_dir/host/bin/ccache -s
             echo "===================================================="
           fi
+
+      - name: Assert Effective Kernel Config
+        # The fragments are only inputs. This reads the .config the compiler actually used and
+        # fails the run before anything is uploaded, so a kernel configuration that does not
+        # match the intent can never reach a release.
+        run: |
+          set -euo pipefail
+
+          KVER=$(sed -n 's/^KERNEL_PATCHVER:=//p' target/linux/qualcommax/Makefile | tr -d '[:space:]')
+          [ -n "$KVER" ] || { echo "::error::cannot read KERNEL_PATCHVER"; exit 1; }
+
+          # Exactly one match, or this step could assert against a stale build tree.
+          KCFGS=$(find build_dir -maxdepth 4 -type f -path "*/linux-*/linux-$KVER/.config" 2>/dev/null | sort)
+          KCOUNT=$(printf '%s' "$KCFGS" | grep -c . || true)
+          if [ "$KCOUNT" -ne 1 ]; then
+            echo "::error::expected exactly one kernel .config for $KVER under build_dir/, found $KCOUNT"
+            if [ "$KCOUNT" -gt 0 ]; then printf '%s\n' "$KCFGS"; fi
+            exit 1
+          fi
+          KCFG=$KCFGS
+          echo "Asserting $KCFG"
+          echo "===================================================="
+
+          ERRORS=0
+          require() {
+            if grep -qxF "$1" "$KCFG"; then
+              echo " [OK] $1"
+            else
+              echo "::error::[KERNEL CONFIG] expected '$1', found '$(grep -E "^${1%%=*}=" "$KCFG" || echo absent)'"
+              ERRORS=$((ERRORS + 1))
+            fi
+          }
+          require_not() {
+            if grep -qxF "$1" "$KCFG"; then
+              echo "::error::[KERNEL CONFIG] '$1' must not be set"
+              ERRORS=$((ERRORS + 1))
+            else
+              echo " [OK] not set: $1"
+            fi
+          }
+
+          echo "--> Accelerated crypto backends (promptless, arm64 default y)"
+          require CONFIG_KERNEL_MODE_NEON=y
+          require CONFIG_CRYPTO_LIB_AES_ARCH=y
+          require CONFIG_CRYPTO_LIB_GF128HASH_ARCH=y
+          require CONFIG_CRYPTO_LIB_SHA1_ARCH=y
+          require CONFIG_CRYPTO_LIB_SHA256_ARCH=y
+          require CONFIG_CRYPTO_LIB_CHACHA_ARCH=y
+          require CONFIG_CRYPTO_LIB_POLY1305_ARCH=y
+
+          echo "--> Built-in crypto for WireGuard / AmneziaWG"
+          require CONFIG_CRYPTO_CHACHA20=y
+          require CONFIG_CRYPTO_CHACHA20POLY1305=y
+          require CONFIG_CRYPTO_AES_ARM64_CE_BLK=y
+          require CONFIG_CRYPTO_GHASH_ARM64_CE=y
+
+          echo "--> Packet steering and eBPF JIT"
+          require CONFIG_RPS=y
+          require CONFIG_XPS=y
+          require CONFIG_RFS_ACCEL=y
+          require CONFIG_BPF_JIT=y
+          require CONFIG_BPF_JIT_ALWAYS_ON=y
+
+          echo "--> Shaper built in"
+          require CONFIG_NET_SCH_CAKE=y
+          require CONFIG_IFB=y
+          require CONFIG_TCP_CONG_BBR=y
+
+          echo "--> Cortex-A53 r0p4 errata and hardening"
+          require CONFIG_ARM64_ERRATUM_843419=y
+          require CONFIG_ARM64_SW_TTBR0_PAN=y
+          require_not CONFIG_ARM64_ERRATUM_832075=y
+
+          echo "--> Not applicable to IPQ8174, deliberately off"
+          require_not CONFIG_ARM64_LSE_ATOMICS=y
+          require_not CONFIG_ARM64_PTR_AUTH=y
+          require_not CONFIG_ARM64_BTI=y
+          require_not CONFIG_ARM64_SVE=y
+          require_not CONFIG_ARM64_MTE=y
+          require_not CONFIG_CRYPTO_DEV_QCE=y
+          require_not CONFIG_PREEMPT_RT=y
+
+          echo "--> Preemption model in use"
+          grep -E '^CONFIG_PREEMPT[A-Z_]*(=| )' "$KCFG" || true
+
+          echo "===================================================="
+          if [ "$ERRORS" -gt 0 ]; then
+            echo "::error::Effective kernel config failed $ERRORS assertion(s); refusing to publish."
+            exit 1
+          fi
+          echo "Effective kernel config matches the intended $KVER configuration."
 
       - name: Organize Artifacts
         run: |
@@ -506,6 +695,9 @@ jobs:
           name: firmware-images
           path: bin/targets/${{ env.TARGET }}/
           retention-days: 1
+          # Without this an empty artifact tree still "succeeds" and the release job
+          # then publishes a release with no firmware in it.
+          if-no-files-found: error
 
   release:
     name: Create a New Release
