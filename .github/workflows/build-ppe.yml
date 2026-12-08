@@ -620,15 +620,27 @@ jobs:
           KVER=$(sed -n 's/^KERNEL_PATCHVER:=//p' target/linux/qualcommax/Makefile | tr -d '[:space:]')
           [ -n "$KVER" ] || { echo "::error::cannot read KERNEL_PATCHVER"; exit 1; }
 
-          # Exactly one match, or this step could assert against a stale build tree.
-          KCFGS=$(find build_dir -maxdepth 4 -type f -path "*/linux-*/linux-$KVER/.config" 2>/dev/null | sort)
+          # Locate the built kernel by shape, not by name: the directory is linux-<full
+          # upstream version> (linux-7.3.8 for KERNEL_PATCHVER 7.3), so deriving it from
+          # KVER would break on every point release. Take whatever single kernel tree the
+          # build produced and check its version against the tree afterwards.
+          KCFGS=$(find build_dir -maxdepth 5 -type f -path "*/linux-*/.config" 2>/dev/null | sort)
           KCOUNT=$(printf '%s' "$KCFGS" | grep -c . || true)
           if [ "$KCOUNT" -ne 1 ]; then
-            echo "::error::expected exactly one kernel .config for $KVER under build_dir/, found $KCOUNT"
+            echo "::error::expected exactly one built kernel .config under build_dir/, found $KCOUNT"
             if [ "$KCOUNT" -gt 0 ]; then printf '%s\n' "$KCFGS"; fi
             exit 1
           fi
           KCFG=$KCFGS
+
+          # The tree said $KVER; make sure that is the kernel that actually got built.
+          # The version needs a boundary after it, or 7.1 would accept linux-7.10.2.
+          case "$KCFG" in
+            */linux-"$KVER"/.config|*/linux-"$KVER".[0-9]*/.config)
+              echo "built kernel matches KERNEL_PATCHVER $KVER" ;;
+            *)
+              echo "::error::built kernel $KCFG does not match KERNEL_PATCHVER $KVER"; exit 1 ;;
+          esac
           echo "Asserting $KCFG"
           echo "===================================================="
 
