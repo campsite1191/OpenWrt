@@ -519,13 +519,17 @@ jobs:
           df -h .ccache
 
       - name: Restore ccache
-        # One fixed key. ccache hashes the compiler itself into every entry
-        # (CCACHE_COMPILERCHECK=content below), so a toolchain change is handled by ccache
-        # missing and recompiling, not by discarding the whole cache.
+        # run_id in the key, with a prefix restore-key: the exact key always misses, so the
+        # newest previous entry is restored through the prefix and this run saves a fresh
+        # one that carries whatever it compiled since. That is the only way the cache can
+        # grow - an existing entry can never be overwritten, and an exact hit is not
+        # re-saved, so a fixed key would freeze the cache at its first contents.
+        # Entries are bounded by the 10 GB repository budget, which evicts by last access.
         uses: actions/cache@v6
         with:
           path: .ccache
-          key: ccache-${{ env.TARGET }}-v1
+          key: ccache-${{ env.TARGET }}-${{ github.run_id }}
+          restore-keys: ccache-${{ env.TARGET }}-
 
       - name: Print Configuration Summary
         run: |
@@ -548,13 +552,14 @@ jobs:
           fi
 
       - name: Restore OpenWrt download pool (dl/)
-        # One fixed key, same reasoning: a tarball pool is content-addressed and extra
-        # tarballs in it are harmless, so the key does not need to track anything.
+        # Same shape as ccache: restore the newest previous pool through the prefix, then
+        # save this run's pool so tarballs upstream added are picked up.
         id: dl
         uses: actions/cache/restore@v6
         with:
           path: dl
-          key: dl-v1
+          key: dl-${{ github.run_id }}
+          restore-keys: dl-
 
       - name: Download Dependencies
         id: download
@@ -576,13 +581,13 @@ jobs:
           echo "grew=$([ "$after" -gt "$before" ] && echo 1 || echo 0)" >> "$GITHUB_OUTPUT"
 
       - name: Save OpenWrt download pool (dl/)
-        # Only on a miss: an existing entry cannot be overwritten, and a hit means the
-        # pool is already stored.
-        if: steps.dl.outputs.cache-hit != 'true' && steps.download.outputs.grew == '1'
+        # Only when the download step actually added something, so a run that restored a
+        # complete pool does not upload ~2 GB again for nothing.
+        if: steps.download.outputs.grew == '1'
         uses: actions/cache/save@v6
         with:
           path: dl
-          key: dl-v1
+          key: dl-${{ github.run_id }}
 
       - name: Build Firmware
         env:
