@@ -342,6 +342,16 @@ jobs:
           set_kcfg CONFIG_NET_SCH_CAKE y
           set_kcfg CONFIG_IFB y
           set_kcfg CONFIG_TCP_CONG_BBR y
+          #     Enabling TCP_CONG_BBR makes DEFAULT_BBR visible in the "Default TCP
+          #     congestion control" choice (net/ipv4/Kconfig guards it with
+          #     "bool \"BBR\" if TCP_CONG_BBR=y"). A visible choice option with no entry in
+          #     the config is treated as new, so syncconfig asks which default to use and
+          #     dies in a non-interactive build. Every other visible option in that choice
+          #     already carries an explicit entry (CONFIG_DEFAULT_CUBIC=y and
+          #     "# CONFIG_DEFAULT_RENO is not set" in generic/config-7.3); this is the one
+          #     that was missing. Keep the default on Cubic.
+          set_kcfg CONFIG_DEFAULT_CUBIC y
+          set_kcfg CONFIG_DEFAULT_BBR n
 
           # 3. Cortex-A53 r0p4 silicon errata. 843419 is what makes arch/arm64/Makefile pass
           #    --fix-cortex-a53-843419 to the vmlinux link; the tree defaults it to n, which
@@ -658,6 +668,10 @@ jobs:
           require CONFIG_NET_SCH_CAKE=y
           require CONFIG_IFB=y
           require CONFIG_TCP_CONG_BBR=y
+          # The default congestion control choice must stay answered, or the next kernel
+          # bump can turn syncconfig interactive again.
+          require CONFIG_DEFAULT_CUBIC=y
+          require_not CONFIG_DEFAULT_BBR=y
 
           echo "--> Cortex-A53 r0p4 errata and hardening"
           require CONFIG_ARM64_ERRATUM_843419=y
