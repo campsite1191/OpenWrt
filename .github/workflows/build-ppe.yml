@@ -620,11 +620,15 @@ jobs:
           KVER=$(sed -n 's/^KERNEL_PATCHVER:=//p' target/linux/qualcommax/Makefile | tr -d '[:space:]')
           [ -n "$KVER" ] || { echo "::error::cannot read KERNEL_PATCHVER"; exit 1; }
 
-          # Locate the built kernel by shape, not by name: the directory is linux-<full
-          # upstream version> (linux-7.3.8 for KERNEL_PATCHVER 7.3), so deriving it from
-          # KVER would break on every point release. Take whatever single kernel tree the
-          # build produced and check its version against the tree afterwards.
-          KCFGS=$(find build_dir -maxdepth 5 -type f -path "*/linux-*/.config" 2>/dev/null | sort)
+          # Locate the target kernel by shape, not by name. Three kernel .config files
+          # exist in a finished build, and only the first is the one to assert against:
+          #   build_dir/target-*/linux-<board>_<subtarget>/linux-<ver>/.config   <- this one
+          #   build_dir/target-*/linux-<board>_<subtarget>/mac80211-regular/...   (backports)
+          #   build_dir/toolchain-*/linux-<ver>/.config                         (headers)
+          # The directory is named after the full upstream version (linux-7.3.8 for
+          # KERNEL_PATCHVER 7.3), so deriving it from KVER would break on every point
+          # release; the target-*/linux-*/linux-* anchor is what picks the right one.
+          KCFGS=$(find build_dir -type f -path "build_dir/target-*/linux-*/linux-*/.config" 2>/dev/null | sort)
           KCOUNT=$(printf '%s' "$KCFGS" | grep -c . || true)
           if [ "$KCOUNT" -ne 1 ]; then
             echo "::error::expected exactly one built kernel .config under build_dir/, found $KCOUNT"
