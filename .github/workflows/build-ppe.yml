@@ -332,15 +332,18 @@ jobs:
           set_kcfg CONFIG_BPF_JIT y
           set_kcfg CONFIG_BPF_JIT_ALWAYS_ON y
 
-          # 2b. CAKE, IFB and BBR built in rather than loaded as modules, so the shaper and
-          #     the congestion control are there the moment the network comes up. These are
-          #     pinned here rather than as CONFIG_KERNEL_* in mx4300-ppe.config because no
-          #     Config.in declares them, and defconfig would drop them. kmod-sched-cake,
-          #     kmod-ifb and kmod-tcp-bbr stay selected and install no .ko: OpenWrt's
-          #     kernel.mk checks modules.builtin and prints a NOTICE instead of failing, and
-          #     modprobe treats a built-in module as already loaded.
+          # 2b. CAKE and BBR built in rather than loaded as modules, so the shaper and the
+          #     congestion control are there the moment the network comes up. Pinned here
+          #     rather than as CONFIG_KERNEL_* in mx4300-ppe.config because no Config.in
+          #     declares them, and defconfig would drop them.
+          #
+          #     IFB is deliberately NOT pinned. Its kmod declares "KCONFIG:=CONFIG_IFB", and
+          #     OpenWrt's package-metadata override turns a selected kmod's symbol into
+          #     CONFIG_IFB=m, which beats the fragment - the run showed CONFIG_IFB=m despite
+          #     a =y pin. IFB is only needed once SQM is configured, so a module is correct
+          #     and kmod-ifb stays selected. BBR is the one that must be built in: its
+          #     default is applied from a late_initcall, before any module can load.
           set_kcfg CONFIG_NET_SCH_CAKE y
-          set_kcfg CONFIG_IFB y
           set_kcfg CONFIG_TCP_CONG_BBR y
           #     Enabling TCP_CONG_BBR makes DEFAULT_BBR visible in the "Default TCP
           #     congestion control" choice (net/ipv4/Kconfig guards it with
@@ -689,6 +692,17 @@ jobs:
               echo " [OK] not set: $1"
             fi
           }
+          require_any() {
+            local want
+            for want in "$@"; do
+              if grep -qxF "$want" "$KCFG"; then
+                echo " [OK] $want"
+                return
+              fi
+            done
+            echo "::error::[KERNEL CONFIG] none of '$*' present"
+            ERRORS=$((ERRORS + 1))
+          }
 
           echo "--> Accelerated crypto backends (promptless, arm64 default y)"
           require CONFIG_KERNEL_MODE_NEON=y
@@ -714,8 +728,10 @@ jobs:
 
           echo "--> Shaper built in"
           require CONFIG_NET_SCH_CAKE=y
-          require CONFIG_IFB=y
           require CONFIG_TCP_CONG_BBR=y
+          # IFB comes from kmod-ifb, and a selected kmod forces its symbol to =m, so either
+          # value is correct here; only its absence would be a problem.
+          require_any CONFIG_IFB=y CONFIG_IFB=m
           # The default congestion control choice must stay answered, or the next kernel
           # bump can turn syncconfig interactive again.
           require CONFIG_DEFAULT_BBR=y
