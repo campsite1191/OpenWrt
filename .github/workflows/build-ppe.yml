@@ -55,7 +55,8 @@ jobs:
       - name: actionlint
         run: |
           set -euo pipefail
-          bash <(curl -fsSL --retry 3 https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash)
+          curl -fsSL --retry 3 https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz \
+            | tar xz actionlint
           ./actionlint .github/workflows/*.yml
 
   check_commits:
@@ -456,6 +457,7 @@ jobs:
             "CONFIG_TARGET_qualcommax_ipq807x=y"
             "CONFIG_TARGET_qualcommax_ipq807x_DEVICE_linksys_mx4300=y"
             "CONFIG_PACKAGE_kmod-nss-wifi-drv=y"
+            "CONFIG_PACKAGE_hostapd-openssl=y"
             "CONFIG_PACKAGE_kmod-amneziawg=y"
             "CONFIG_PACKAGE_smartdns=y"
             "CONFIG_PACKAGE_luci-app-smartdns=y"
@@ -492,6 +494,7 @@ jobs:
             "CONFIG_FEED_amnezia=y"
             "CONFIG_PACKAGE_tc-full=y"
             "CONFIG_PACKAGE_wpad-basic-mbedtls=y"
+            "CONFIG_PACKAGE_wpad-openssl=y"
             "CONFIG_PACKAGE_apk-mbedtls=y"
             "CONFIG_PACKAGE_libustream-mbedtls=y"
             "CONFIG_LIBCURL_MBEDTLS=y"
