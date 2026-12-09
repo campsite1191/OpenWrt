@@ -310,7 +310,7 @@ jobs:
           set_kcfg CONFIG_CRYPTO_SHA1 y
           set_kcfg CONFIG_CRYPTO_SHA256 y
 
-          # 1b. WireGuard / AmneziaWG crypto built in. Both currently pull
+          # 1b. AmneziaWG crypto built in. kmod-amneziawg pulls
           #     kmod-crypto-lib-chacha20 and -chacha20poly1305 as modules; building the
           #     crypto-API wrappers in removes a module load from the handshake path and
           #     lets the NEON backends be reached from builtin code. The two hidden kmod
@@ -323,7 +323,7 @@ jobs:
           set_kcfg CONFIG_CRYPTO_AES_ARM64_CE_BLK y
           set_kcfg CONFIG_CRYPTO_GHASH_ARM64_CE y
 
-          # 2. Multi-Core Packet Steering & eBPF JIT (WireGuard / AmneziaWG / SQM / CAKE).
+          # 2. Multi-Core Packet Steering & eBPF JIT (AmneziaWG / SQM / CAKE).
           #    BPF_JIT_ALWAYS_ON drops the interpreter entirely: a BPF program either JITs or
           #    the load fails, which removes an attack surface and the interpreter's slowdown.
           set_kcfg CONFIG_RPS y
@@ -495,6 +495,9 @@ jobs:
             "CONFIG_PACKAGE_apk-mbedtls=y"
             "CONFIG_PACKAGE_libustream-mbedtls=y"
             "CONFIG_LIBCURL_MBEDTLS=y"
+            "CONFIG_PACKAGE_kmod-wireguard=y"
+            "CONFIG_PACKAGE_wireguard-tools=y"
+            "CONFIG_PACKAGE_luci-proto-wireguard=y"
           )
 
           for sym in "${FORBIDDEN_SYMBOLS[@]}"; do
@@ -696,7 +699,7 @@ jobs:
           require CONFIG_CRYPTO_LIB_CHACHA_ARCH=y
           require CONFIG_CRYPTO_LIB_POLY1305_ARCH=y
 
-          echo "--> Built-in crypto for WireGuard / AmneziaWG"
+          echo "--> Built-in crypto for AmneziaWG"
           require CONFIG_CRYPTO_CHACHA20=y
           require CONFIG_CRYPTO_CHACHA20POLY1305=y
           require CONFIG_CRYPTO_AES_ARM64_CE_BLK=y
