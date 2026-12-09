@@ -285,7 +285,7 @@ jobs:
             [ -f "$f" ] || { echo "::error::no kernel config fragment for $KVER: $f"; exit 1; }
           done
 
-          PATTERN='^(# )?CONFIG_(CRYPTO_(LIB_(AES|GF128HASH|SHA1|SHA256|CHACHA|POLY1305|CRC32)_ARCH|SHA1|SHA256|CHACHA20|CHACHA20POLY1305|AES_ARM64_CE_BLK|GHASH_ARM64_CE)|KERNEL_MODE_NEON|CRYPTO_DEV_QCE|RPS|XPS|RFS_ACCEL|BPF_JIT(_ALWAYS_ON)?|NET_SCH_CAKE|IFB|TCP_CONG_BBR|ARM64_(SW_TTBR0_PAN|ERRATUM_8(43419|32075)|LSE_ATOMICS|PTR_AUTH|BTI|SVE|MTE|AMU_EXTN|RAS_EXTN)|PREEMPT[A-Z_]*)(=| is not set)'
+          PATTERN='^(# )?CONFIG_(CRYPTO_(LIB_(AES|GF128HASH|SHA1|SHA256|CHACHA|POLY1305|CRC32)_ARCH|SHA1|SHA256|CHACHA20|CHACHA20POLY1305|AES_ARM64_CE_BLK|GHASH_ARM64_CE)|KERNEL_MODE_NEON|CRYPTO_DEV_QCE|RPS|XPS|RFS_ACCEL|BPF_JIT(_ALWAYS_ON)?|NET_SCH_CAKE|IFB|TCP_CONG_BBR|DEFAULT_(BBR|CUBIC)|ARM64_(SW_TTBR0_PAN|ERRATUM_8(43419|32075)|LSE_ATOMICS|PTR_AUTH|BTI|SVE|MTE|AMU_EXTN|RAS_EXTN)|PREEMPT[A-Z_]*)(=| is not set)'
 
           echo "=== BEFORE (generic + qualcommax fragments, $KVER) ==="
           for f in "$GEN_CFG" "$CFG" "$SUB_CFG"; do
@@ -337,12 +337,12 @@ jobs:
           #     rather than as CONFIG_KERNEL_* in mx4300-ppe.config because no Config.in
           #     declares them, and defconfig would drop them.
           #
-          #     IFB is deliberately NOT pinned. Its kmod declares "KCONFIG:=CONFIG_IFB", and
-          #     OpenWrt's package-metadata override turns a selected kmod's symbol into
-          #     CONFIG_IFB=m, which beats the fragment - the run showed CONFIG_IFB=m despite
-          #     a =y pin. IFB is only needed once SQM is configured, so a module is correct
-          #     and kmod-ifb stays selected. BBR is the one that must be built in: its
-          #     default is applied from a late_initcall, before any module can load.
+          #     IFB is deliberately NOT pinned. It depends on NET_ACT_MIRRED ||
+          #     NFT_FWD_NETDEV, and kmod-sched-core makes NET_ACT_MIRRED=m, so IFB cannot
+          #     be y however the fragment votes; a tristate never exceeds its dependency.
+          #     IFB is only needed once SQM is configured, so a module is correct and
+          #     kmod-ifb stays selected. BBR is the one that must be built in: its default
+          #     is applied from a late_initcall, before any module can load.
           set_kcfg CONFIG_NET_SCH_CAKE y
           set_kcfg CONFIG_TCP_CONG_BBR y
           #     Enabling TCP_CONG_BBR makes DEFAULT_BBR visible in the "Default TCP
@@ -618,10 +618,9 @@ jobs:
         # so a kernel configuration that does not match the intent can never reach a release.
         #
         # It must never fail a build that already succeeded over its own housekeeping: a
-        # build is over an hour, and three runs in a row were lost to this step guessing
-        # the kernel directory rather than reading it. So:
-        #   - the path comes from OpenWrt first, then from an anchored search
-        #   - anything structural (path not found, more than one candidate) is a warning
+        # build is over an hour, and several runs in a row were lost to this step guessing
+        # the kernel directory. So:
+        #   - discovery failure (no candidate, or more than one) is a warning
         #   - only a symbol mismatch against a located file fails the run
         run: |
           set -euo pipefail
@@ -629,43 +628,27 @@ jobs:
           KVER=$(sed -n 's/^KERNEL_PATCHVER:=//p' target/linux/qualcommax/Makefile | tr -d '[:space:]')
           [ -n "$KVER" ] || { echo "::error::cannot read KERNEL_PATCHVER"; exit 1; }
 
-          # 1. Ask OpenWrt. include/toplevel.mk has "val.% var.%: FORCE", which prints any
-          #    make variable, so this needs no assumption about directory naming at all.
-          KCFG=""
-          LINUX_DIR=$(make -s val.LINUX_DIR 2>/dev/null | tail -n1 || true)
-          if [ -n "$LINUX_DIR" ] && [ -f "$LINUX_DIR/.config" ]; then
-            KCFG="$LINUX_DIR/.config"
-            echo "kernel build dir from make val.LINUX_DIR: $KCFG"
-          else
-            echo "make val.LINUX_DIR gave nothing usable ('$LINUX_DIR'); falling back to a search"
-          fi
-
-          # 2. Fall back to an anchored search. A finished build has three kernel .config
-          #    files, and the anchor is what separates the target kernel from the other two:
-          #      build_dir/target-*/linux-<board>_<subtarget>/linux-<ver>/.config   <- this one
-          #      build_dir/target-*/linux-<board>_<subtarget>/mac80211-regular/...   (backports)
-          #      build_dir/toolchain-*/linux-<ver>/.config                         (headers)
-          #    The directory carries the full upstream version (linux-7.3.8 for KERNEL_PATCHVER
-          #    7.3), so the version cannot be part of the pattern.
-          if [ -z "$KCFG" ]; then
-            CANDIDATES=$(find build_dir -type f -path "build_dir/target-*/linux-*/linux-*/.config" 2>/dev/null | sort)
-            COUNT=$(printf '%s' "$CANDIDATES" | grep -c . || true)
-            if [ "$COUNT" -eq 1 ]; then
-              KCFG="$CANDIDATES"
-              echo "kernel build dir from the anchored search: $KCFG"
-            fi
-          fi
-
-          # 3. Never fail on this. Print what is there so the next change can be made from
-          #    the log rather than from another hour-long build.
-          if [ -z "$KCFG" ]; then
-            echo "::warning::could not locate the built kernel .config; skipping the assertions"
+          # Locate the target kernel by shape, not by version. Three kernel .config files
+          # exist in a finished build, and only the first is the one to assert against:
+          #   build_dir/target-*/linux-<board>_<subtarget>/linux-<ver>/.config   <- this one
+          #   build_dir/target-*/linux-<board>_<subtarget>/mac80211-regular/...   (backports)
+          #   build_dir/toolchain-*/linux-<ver>/.config                         (headers)
+          # The directory carries the full upstream version (linux-7.3.8 for KERNEL_PATCHVER
+          # 7.3), so the version cannot be part of the pattern; the
+          # build_dir/target-*/linux-*/linux-* anchor is what separates it from the other
+          # two, because `*` in find -path spans slashes. Asking make for LINUX_DIR was
+          # tried first and returned empty from the top level, so it is not used.
+          CANDIDATES=$(find build_dir -type f -path "build_dir/target-*/linux-*/linux-*/.config" 2>/dev/null | sort)
+          COUNT=$(printf '%s' "$CANDIDATES" | grep -c . || true)
+          if [ "$COUNT" -ne 1 ]; then
+            echo "::warning::expected exactly one target kernel .config, found $COUNT; skipping the assertions"
             find build_dir -type f -name .config 2>/dev/null | sort | sed 's/^/  /'
             exit 0
           fi
+          KCFG=$CANDIDATES
 
-          # 4. A warning, not a failure: the path was read from OpenWrt or matched
-          #    unambiguously, and the version boundary is this step's own assumption.
+          # A warning, not a failure: the file was located unambiguously, and the
+          # version boundary is this step's own assumption.
           case "$KCFG" in
             */linux-"$KVER"/.config|*/linux-"$KVER".[0-9]*/.config)
               echo "built kernel matches KERNEL_PATCHVER $KVER" ;;
@@ -729,8 +712,8 @@ jobs:
           echo "--> Shaper built in"
           require CONFIG_NET_SCH_CAKE=y
           require CONFIG_TCP_CONG_BBR=y
-          # IFB comes from kmod-ifb, and a selected kmod forces its symbol to =m, so either
-          # value is correct here; only its absence would be a problem.
+          # IFB depends on NET_ACT_MIRRED || NFT_FWD_NETDEV, and NET_ACT_MIRRED is =m via
+          # kmod-sched-core, so IFB is capped at =m either way; only its absence would fail.
           require_any CONFIG_IFB=y CONFIG_IFB=m
           # The default congestion control choice must stay answered, or the next kernel
           # bump can turn syncconfig interactive again.
@@ -764,8 +747,8 @@ jobs:
       - name: Organize Artifacts
         run: |
           cp .config bin/targets/${{ env.TARGET }}/config.txt
-          tree bin/targets/${{ env.TARGET }} > bin/targets/${{ env.TARGET }}/file_list.txt
           rm -rf bin/targets/${{ env.TARGET }}/packages
+          tree bin/targets/${{ env.TARGET }} > bin/targets/${{ env.TARGET }}/file_list.txt
 
       - name: Upload Build Artifacts
         uses: actions/upload-artifact@v7
