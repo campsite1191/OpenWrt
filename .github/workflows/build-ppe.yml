@@ -167,10 +167,12 @@ jobs:
 
       - name: Apply Temporary Patch
         # Always the PR's current patch, so a fix pushed to the PR is picked up by the
-        # next build without a commit here.
+        # next build without a commit here. --retry-all-errors matters: patch-diff
+        # occasionally answers runner IPs with 403/5xx, plain --retry does not retry
+        # 403, and the step then dies curl exit 22 in seconds (run #76).
         run: |
           set -euo pipefail
-          curl -fsSL --retry 3 --retry-delay 2 --max-time 60 "${{ env.PR19071_URL }}" -o /tmp/19071.patch
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 --max-time 60 "${{ env.PR19071_URL }}" -o /tmp/19071.patch
           if patch -p1 --dry-run --forward </tmp/19071.patch >/dev/null 2>&1; then
             echo "Applying OpenWrt PR #19071 (OpenSSL QUIC/KTLS)..."
             patch -p1 --forward </tmp/19071.patch
@@ -224,10 +226,10 @@ jobs:
 
       - name: Apply Hardware PPE-QoS SQM Backend Patch
         # Always the current patch from main, so an upstream change to the pin lands
-        # in the next build.
+        # in the next build. Same --retry-all-errors rationale as PR #19071 above.
         run: |
           set -euo pipefail
-          curl -fsSL --retry 3 --retry-delay 2 --max-time 60 "${{ env.HW_PPE_URL }}" -o /tmp/hw_ppe.patch
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 --max-time 60 "${{ env.HW_PPE_URL }}" -o /tmp/hw_ppe.patch
           if patch -p1 -d feeds/packages --dry-run --forward </tmp/hw_ppe.patch >/dev/null 2>&1; then
             echo "Applying sqm-scripts hw_ppe fork patch..."
             patch -p1 -d feeds/packages --forward </tmp/hw_ppe.patch
