@@ -167,12 +167,16 @@ jobs:
 
       - name: Apply Temporary Patch
         # Always the PR's current patch, so a fix pushed to the PR is picked up by the
-        # next build without a commit here. --retry-all-errors matters: patch-diff
-        # occasionally answers runner IPs with 403/5xx, plain --retry does not retry
-        # 403, and the step then dies curl exit 22 in seconds (run #76).
+        # next build without a commit here. Fetched via the API with an explicit
+        # User-Agent, not the web .patch URL: the web redirect target (patch-diff)
+        # answers runner IPs with HTTP errors on every attempt - curl exit 22,
+        # runs #76 and #77 - while the API serves the same patch as 200 OK.
         run: |
           set -euo pipefail
-          curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 --max-time 60 "${{ env.PR19071_URL }}" -o /tmp/19071.patch
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 --max-time 60 \
+            -H "Accept: application/vnd.github.patch" -H "User-Agent: OpenWrt-PPE-build" \
+            -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+            "https://api.github.com/repos/openwrt/openwrt/pulls/19071" -o /tmp/19071.patch
           if patch -p1 --dry-run --forward </tmp/19071.patch >/dev/null 2>&1; then
             echo "Applying OpenWrt PR #19071 (OpenSSL QUIC/KTLS)..."
             patch -p1 --forward </tmp/19071.patch
@@ -226,10 +230,13 @@ jobs:
 
       - name: Apply Hardware PPE-QoS SQM Backend Patch
         # Always the current patch from main, so an upstream change to the pin lands
-        # in the next build. Same --retry-all-errors rationale as PR #19071 above.
+        # in the next build. Explicit User-Agent and retry-all-errors for the same
+        # reason as the PR #19071 fetch above.
         run: |
           set -euo pipefail
-          curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 --max-time 60 "${{ env.HW_PPE_URL }}" -o /tmp/hw_ppe.patch
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 --max-time 60 \
+            -H "User-Agent: OpenWrt-PPE-build" \
+            "${{ env.HW_PPE_URL }}" -o /tmp/hw_ppe.patch
           if patch -p1 -d feeds/packages --dry-run --forward </tmp/hw_ppe.patch >/dev/null 2>&1; then
             echo "Applying sqm-scripts hw_ppe fork patch..."
             patch -p1 -d feeds/packages --forward </tmp/hw_ppe.patch
