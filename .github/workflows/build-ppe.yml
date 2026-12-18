@@ -35,10 +35,9 @@ env:
   CUSTOM_FILES_PATH: files/
 
   # Third-party inputs are fetched from their upstream branches, so each build picks
-  # up the latest of each: a fix pushed to the OpenWrt PR, to Qualcommax_NSS_Builder
-  # or to the luci branch lands in the next build without a commit here.
+  # up the latest of each: a fix pushed to the OpenWrt PR or to the luci branch lands
+  # in the next build without a commit here.
   PR19071_URL: https://github.com/openwrt/openwrt/pull/19071.patch
-  HW_PPE_URL: https://raw.githubusercontent.com/JuliusBairaktaris/Qualcommax_NSS_Builder/main/patches/feeds/ppe-nss/packages/0001-sqm-scripts-pin-the-fork-that-carries-hw_ppe.patch
   LUCI_PPE_QOS_REPO: https://github.com/JuliusBairaktaris/luci.git
   LUCI_PPE_QOS_REF: luci-app-ppe-qos
   SPEEDTEST_URL: https://install.speedtest.net/app/cli/ookla-speedtest-1.3.0-linux-aarch64.tgz
@@ -228,26 +227,6 @@ jobs:
           rm -rf /tmp/luci-fork
           ./scripts/feeds update -i luci
 
-      - name: Apply Hardware PPE-QoS SQM Backend Patch
-        # Always the current patch from main, so an upstream change to the pin lands
-        # in the next build. Explicit User-Agent and retry-all-errors for the same
-        # reason as the PR #19071 fetch above.
-        run: |
-          set -euo pipefail
-          curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 --max-time 60 \
-            -H "User-Agent: OpenWrt-PPE-build" \
-            "${{ env.HW_PPE_URL }}" -o /tmp/hw_ppe.patch
-          if patch -p1 -d feeds/packages --dry-run --forward </tmp/hw_ppe.patch >/dev/null 2>&1; then
-            echo "Applying sqm-scripts hw_ppe fork patch..."
-            patch -p1 -d feeds/packages --forward </tmp/hw_ppe.patch
-          elif patch -p1 -d feeds/packages --dry-run --reverse </tmp/hw_ppe.patch >/dev/null 2>&1; then
-            echo "Skipping sqm-scripts hw_ppe fork patch (already applied)"
-          else
-            echo "::error::sqm-scripts hw_ppe fork patch does not apply cleanly to feeds/packages"
-            exit 1
-          fi
-          rm -f /tmp/hw_ppe.patch
-
       - name: Fetch SmartDNS and LuCI App
         run: |
           rm -rf feeds/packages/net/smartdns feeds/luci/applications/luci-app-smartdns
@@ -353,7 +332,7 @@ jobs:
           #     IFB is only needed once SQM is configured, so a module is correct and
           #     kmod-ifb stays selected. BBR is the one that must be built in: its default
           #     is applied from a late_initcall, before any module can load.
-          set_kcfg CONFIG_NET_SCH_CAKE y
+          # set_kcfg CONFIG_NET_SCH_CAKE y
           set_kcfg CONFIG_TCP_CONG_BBR y
           #     Enabling TCP_CONG_BBR makes DEFAULT_BBR visible in the "Default TCP
           #     congestion control" choice (net/ipv4/Kconfig guards it with
@@ -416,13 +395,6 @@ jobs:
 
           # 1. PHYSICAL FILE & PATCH APPLICATION INTEGRITY
           echo "--> Checking physical patch injection..."
-          
-          if git -C feeds/packages diff --quiet net/sqm-scripts/Makefile; then
-            echo "::error::[PATCH FAILURE] net/sqm-scripts/Makefile was not modified by the hw_ppe fork patch!"
-            ERRORS=$((ERRORS + 1))
-          else
-            echo " [OK] sqm-scripts Makefile successfully patched with hw_ppe fork"
-          fi
 
           if [ ! -f "package/feeds/luci/luci-app-qca-ppe-qos/Makefile" ]; then
             echo "::error::[FEED SYMLINK FAILURE] luci-app-qca-ppe-qos/Makefile not found in package/feeds/luci/"
@@ -471,7 +443,7 @@ jobs:
             "CONFIG_PACKAGE_smartdns=y"
             "CONFIG_PACKAGE_luci-app-smartdns=y"
             "CONFIG_PACKAGE_luci-app-qca-ppe-qos=y"
-            "CONFIG_PACKAGE_sqm-scripts=y"
+            # "CONFIG_PACKAGE_sqm-scripts=y"
           )
 
           for sym in "${ESSENTIAL_SYMBOLS[@]}"; do
@@ -724,12 +696,12 @@ jobs:
           require CONFIG_BPF_JIT=y
           require CONFIG_BPF_JIT_ALWAYS_ON=y
 
-          echo "--> Shaper built in"
-          require CONFIG_NET_SCH_CAKE=y
+          echo "--> Congestion control (and optional SQM shaper) built in"
+          # require CONFIG_NET_SCH_CAKE=y
           require CONFIG_TCP_CONG_BBR=y
           # IFB depends on NET_ACT_MIRRED || NFT_FWD_NETDEV, and NET_ACT_MIRRED is =m via
           # kmod-sched-core, so IFB is capped at =m either way; only its absence would fail.
-          require_any CONFIG_IFB=y CONFIG_IFB=m
+          # require_any CONFIG_IFB=y CONFIG_IFB=m
           # The default congestion control choice must stay answered, or the next kernel
           # bump can turn syncconfig interactive again.
           require CONFIG_DEFAULT_BBR=y
