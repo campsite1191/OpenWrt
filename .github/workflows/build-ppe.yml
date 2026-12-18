@@ -274,7 +274,7 @@ jobs:
             [ -f "$f" ] || { echo "::error::no kernel config fragment for $KVER: $f"; exit 1; }
           done
 
-          PATTERN='^(# )?CONFIG_(CRYPTO_(LIB_(AES|GF128HASH|SHA1|SHA256|CHACHA|POLY1305|CRC32)_ARCH|SHA1|SHA256|CHACHA20|CHACHA20POLY1305|AES_ARM64_CE_BLK|GHASH_ARM64_CE)|KERNEL_MODE_NEON|CRYPTO_DEV_QCE|RPS|XPS|RFS_ACCEL|BPF_JIT(_ALWAYS_ON)?|NET_SCH_CAKE|IFB|TCP_CONG_BBR|DEFAULT_(BBR|CUBIC)|ARM64_(SW_TTBR0_PAN|ERRATUM_8(43419|32075)|LSE_ATOMICS|PTR_AUTH|BTI|SVE|MTE|AMU_EXTN|RAS_EXTN)|PREEMPT[A-Z_]*)(=| is not set)'
+          PATTERN='^(# )?CONFIG_(CRYPTO_(LIB_(AES|GF128HASH|SHA1|SHA256|CHACHA|POLY1305|CRC32)_ARCH|SHA1|SHA256|CHACHA20|CHACHA20POLY1305|AES_ARM64_CE_BLK|GHASH_ARM64_CE)|KERNEL_MODE_NEON|CRYPTO_DEV_QCE|RPS|XPS|RFS_ACCEL|BPF_JIT(_ALWAYS_ON)?|TCP_CONG_BBR|DEFAULT_(BBR|CUBIC)|ARM64_(SW_TTBR0_PAN|ERRATUM_8(43419|32075)|LSE_ATOMICS|PTR_AUTH|BTI|SVE|MTE|AMU_EXTN|RAS_EXTN)|PREEMPT[A-Z_]*)(=| is not set)'
 
           echo "=== BEFORE (generic + qualcommax fragments, $KVER) ==="
           for f in "$GEN_CFG" "$CFG" "$SUB_CFG"; do
@@ -312,7 +312,7 @@ jobs:
           set_kcfg CONFIG_CRYPTO_AES_ARM64_CE_BLK y
           set_kcfg CONFIG_CRYPTO_GHASH_ARM64_CE y
 
-          # 2. Multi-Core Packet Steering & eBPF JIT (AmneziaWG / SQM / CAKE).
+          # 2. Multi-Core Packet Steering & eBPF JIT (AmneziaWG).
           #    BPF_JIT_ALWAYS_ON drops the interpreter entirely: a BPF program either JITs or
           #    the load fails, which removes an attack surface and the interpreter's slowdown.
           set_kcfg CONFIG_RPS y
@@ -321,18 +321,10 @@ jobs:
           set_kcfg CONFIG_BPF_JIT y
           set_kcfg CONFIG_BPF_JIT_ALWAYS_ON y
 
-          # 2b. CAKE and BBR built in rather than loaded as modules, so the shaper and the
-          #     congestion control are there the moment the network comes up. Pinned here
-          #     rather than as CONFIG_KERNEL_* in mx4300-ppe.config because no Config.in
-          #     declares them, and defconfig would drop them.
-          #
-          #     IFB is deliberately NOT pinned. It depends on NET_ACT_MIRRED ||
-          #     NFT_FWD_NETDEV, and kmod-sched-core makes NET_ACT_MIRRED=m, so IFB cannot
-          #     be y however the fragment votes; a tristate never exceeds its dependency.
-          #     IFB is only needed once SQM is configured, so a module is correct and
-          #     kmod-ifb stays selected. BBR is the one that must be built in: its default
-          #     is applied from a late_initcall, before any module can load.
-          # set_kcfg CONFIG_NET_SCH_CAKE y
+          # 2b. BBR built in rather than loaded as a module: its default is applied from a
+          #     late_initcall, before any module can load. Pinned here rather than as
+          #     CONFIG_KERNEL_* in mx4300-ppe.config because no Config.in declares it, and
+          #     defconfig would drop it.
           set_kcfg CONFIG_TCP_CONG_BBR y
           #     Enabling TCP_CONG_BBR makes DEFAULT_BBR visible in the "Default TCP
           #     congestion control" choice (net/ipv4/Kconfig guards it with
@@ -443,7 +435,6 @@ jobs:
             "CONFIG_PACKAGE_smartdns=y"
             "CONFIG_PACKAGE_luci-app-smartdns=y"
             "CONFIG_PACKAGE_luci-app-qca-ppe-qos=y"
-            # "CONFIG_PACKAGE_sqm-scripts=y"
           )
 
           for sym in "${ESSENTIAL_SYMBOLS[@]}"; do
@@ -662,17 +653,6 @@ jobs:
               echo " [OK] not set: $1"
             fi
           }
-          require_any() {
-            local want
-            for want in "$@"; do
-              if grep -qxF "$want" "$KCFG"; then
-                echo " [OK] $want"
-                return
-              fi
-            done
-            echo "::error::[KERNEL CONFIG] none of '$*' present"
-            ERRORS=$((ERRORS + 1))
-          }
 
           echo "--> Accelerated crypto backends (promptless, arm64 default y)"
           require CONFIG_KERNEL_MODE_NEON=y
@@ -696,12 +676,8 @@ jobs:
           require CONFIG_BPF_JIT=y
           require CONFIG_BPF_JIT_ALWAYS_ON=y
 
-          echo "--> Congestion control (and optional SQM shaper) built in"
-          # require CONFIG_NET_SCH_CAKE=y
+          echo "--> BBR congestion control built in"
           require CONFIG_TCP_CONG_BBR=y
-          # IFB depends on NET_ACT_MIRRED || NFT_FWD_NETDEV, and NET_ACT_MIRRED is =m via
-          # kmod-sched-core, so IFB is capped at =m either way; only its absence would fail.
-          # require_any CONFIG_IFB=y CONFIG_IFB=m
           # The default congestion control choice must stay answered, or the next kernel
           # bump can turn syncconfig interactive again.
           require CONFIG_DEFAULT_BBR=y
